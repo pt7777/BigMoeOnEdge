@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- **The host expert cache warmed at load from the model's routing record** (`--cache-warm`,
+  experimental). A host expert cache started empty and paid every expert it would hold as a miss
+  inside a decode step, read from the model file one layer's experts at a time with the step waiting;
+  on a box reading a SATA drive the first answers of a model several times its memory decoded about
+  3x slower than a stock load that maps the file and reads it whole (#802). `--auto` now fills
+  the cache at load with what the record decoded most often, hottest first, up to the cache's budget,
+  a layer per batch in file order on every I/O lane. Until a step hits one, a warmed expert is a
+  guess and the first thing evicted, before a prompt's own cold misses, so a long prompt the record's
+  experts do not suit keeps the whole cache for itself; the server's answer line says how many were
+  hit and how many went unhit. It does so where the record says the cold misses are first
+  touches and the fill costs no more than they would: the bytes read at load at the last warm's
+  measured rate, or on the file at the storage probe's rate before any, against the same bytes as
+  misses inside the steps. The warm runs at load and not on the speculative `--prefetch` path, since
+  every real load cancels queued speculative reads. New gate: G30
+  ([hardware-planning.md](docs/hardware-planning.md#the-host-expert-cache-warmed-at-load)).
+
 ## [0.55.1] - 2026-12-10
 
 ### Changed

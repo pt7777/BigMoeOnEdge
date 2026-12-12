@@ -128,6 +128,7 @@ bool ExpertStreamSource::init(const std::vector<std::string> & shard_paths,
     // before any expert buffer is allocated, because the buffers are aligned to what the readers
     // learn about the files: the coarsest granule over the shards, and never less than a page.
     const size_t max_slice = max_full_any / (size_t) n_expert_;
+    max_slice_ = max_slice;
     buf_align_ = page_;
     for (const std::string & sp : shard_paths) {
         readers_.push_back(std::unique_ptr<FileReader>(new FileReader()));
@@ -265,6 +266,8 @@ bool ExpertStreamSource::init(const std::vector<std::string> & shard_paths,
         spec_remaining_.assign(n_entry, 0);
         ever_evicted_.assign(n_entry, 0);
         cold_gen_.assign(n_entry, 0);
+        cwarm_.assign(n_entry, 0);
+        cwarm_n_ = 0;
         // dt:open.stream.eviction
         if (freq_half_life_ > 0) {
             cfreq_.assign(n_entry, 0.0);
@@ -488,6 +491,35 @@ bool ExpertStreamSource::read_slice(int lane, const IoJob & j) {
         io_trace_rows_.push_back(r);
     }
     return true;
+}
+
+// The serial path's read of jobs_[0, njobs): this thread reads as lane 0 beside the workers, or alone
+// where there is one lane or one job. Overlapped, lane 0 has a worker of its own (set_overlap) and
+// only a warm reads through here, so this thread publishes the batch and waits for it.
+bool ExpertStreamSource::read_batch(size_t njobs) {
+    if (njobs == 0) return true;
+    // dt:tok.load.read
+    if (!overlap_ && (io_threads_ <= 1 || njobs <= 1)) {
+        for (size_t i = 0; i < njobs; ++i)
+            if (!read_slice(0, jobs_[i])) return false;
+        return true;
+    }
+    uint64_t my_gen;
+    {
+        std::lock_guard<std::mutex> lk(io_mtx_);
+        batch_njobs_ = njobs;
+        next_idx_ = 0;
+        done_cnt_ = 0;
+        io_err_.store(false);
+        my_gen = ++batch_gen_;
+    }
+    io_cv_.notify_all();
+    if (!overlap_) io_drain(0, my_gen);
+    {
+        std::unique_lock<std::mutex> lk(io_mtx_);
+        io_cv_done_.wait(lk, [&] { return done_cnt_ == njobs || io_stop_; });
+    }
+    return !io_err_.load();
 }
 
 void ExpertStreamSource::set_io_trace(bool on) {
@@ -1069,8 +1101,30 @@ void ExpertStreamSource::freq_pass_check(int il) {
     freq_last_il_ = il;
 }
 
+void ExpertStreamSource::warm_gone(int32_t id, bool hit) {
+    if (!cwarm_[id]) return;
+    cwarm_[id] = 0;
+    --cwarm_n_;
+    ++(hit ? warm_hits_ : warm_evicted_);
+}
+
 void ExpertStreamSource::evict_to_budget(bool spare_current) {
     if (cresident_ <= cache_max_) return;
+    // A warmed entry no step has hit goes first, from the cold end. A prompt admits its misses at the
+    // cold end too, below the warm (admit_entry), and both score nothing yet: without this pass the
+    // prompt evicted its own reads and kept the warm's unused guesses through the whole prefill, a
+    // cache smaller by them for the prompt (measured: a 16k prompt read 18% more with a full warm).
+    // What a step hit is an ordinary entry by then and stays under the policy below. Never a staged
+    // entry: staging hits it (touch_entry) or it was a miss, not warmed.
+    // dt:tok.evict.warm
+    if (cwarm_n_ > 0) {
+        for (int32_t id = ctail_; id != -1 && cresident_ > cache_max_ && cwarm_n_ > 0;) {
+            const int32_t prev = cprev_[id];
+            if (cwarm_[id]) evict_entry(id);
+            id = prev;
+        }
+        if (cresident_ <= cache_max_) return;
+    }
     // dt:tok.evict
     if (freq_half_life_ <= 0) {
         // LRU: the staged entries sit at the hot end, so the first spared tail ends the sweep.
@@ -1115,6 +1169,7 @@ void ExpertStreamSource::evict_to_budget(bool spare_current) {
 
 void ExpertStreamSource::evict_entry(int32_t id) {
     ++evictions_;
+    warm_gone(id, /*hit=*/false);
     ever_evicted_[id] = 1; // the next read of this entry is the cache paying twice
     release_entry_pages(id);
     cvalid_[id] = 0;
@@ -1307,6 +1362,7 @@ void ExpertStreamSource::retire_dropped_tail() {
         const int32_t id = ctail_;
         const size_t bytes = entry_bytes(id / n_expert_);
         ++swept_;
+        warm_gone(id, /*hit=*/false);
         shrink_for_drop(bytes);
         ever_evicted_[id] = 1; // a later read of it is the cache paying twice
         release_entry_pages(id);
@@ -1443,6 +1499,7 @@ bool ExpertStreamSource::touch_entry(int il, int e, bool & hit, bool promote, in
     if (lost) {
         shrink_for_drop(entry_bytes(il));
         cspec_[id] = 0;
+        warm_gone(id, /*hit=*/false);
         if (promote) {
             lru_unlink(id);
             admit_entry(id);
@@ -1454,6 +1511,7 @@ bool ExpertStreamSource::touch_entry(int il, int e, bool & hit, bool promote, in
     }
     if (cvalid_[id]) {
         chits_++;
+        warm_gone(id, /*hit=*/true);
         if (cspec_[id]) { // this hit was served by a speculative prefetch — count it useful once
             spec_useful_.fetch_add(1);
             cspec_[id] = 0;
@@ -1584,30 +1642,7 @@ bool ExpertStreamSource::load_layer(int il, const int32_t * ids, int n_ids) {
     const size_t njobs = jobs_.size();
     mgmt_ns_.fetch_add((long long) std::chrono::duration_cast<std::chrono::nanoseconds>(clock_t_::now() - tm0).count());
     const auto t0 = clock_t_::now();
-    // dt:tok.load.read
-    if (io_threads_ <= 1 || njobs <= 1) {
-        for (size_t i = 0; i < njobs; ++i) {
-            const IoJob & j = jobs_[i];
-            if (!read_slice(0, j)) return failed();
-        }
-    } else {
-        uint64_t my_gen;
-        {
-            std::lock_guard<std::mutex> lk(io_mtx_);
-            batch_njobs_ = njobs;
-            next_idx_ = 0;
-            done_cnt_ = 0;
-            io_err_.store(false);
-            my_gen = ++batch_gen_;
-        }
-        io_cv_.notify_all();
-        io_drain(0, my_gen);
-        {
-            std::unique_lock<std::mutex> lk(io_mtx_);
-            io_cv_done_.wait(lk, [&] { return done_cnt_ == njobs || io_stop_; });
-        }
-        if (io_err_.load()) return failed();
-    }
+    if (!read_batch(njobs)) return failed();
     read_ns_.fetch_add((long long) std::chrono::duration_cast<std::chrono::nanoseconds>(clock_t_::now() - t0).count());
 
     if (cache_max_) {
@@ -1618,6 +1653,116 @@ bool ExpertStreamSource::load_layer(int il, const int32_t * ids, int n_ids) {
             (long long) std::chrono::duration_cast<std::chrono::nanoseconds>(clock_t_::now() - te0).count());
     }
     return true;
+}
+
+// ── warm: the load fills the cache from the model's routing record ─────────────────
+// A short session pays every expert it will keep as a miss inside a step: one layer's reads at a
+// time, the step waiting on them. Read at load instead, a layer per batch with every lane busy, the
+// same bytes come in before the first request and the record's hottest experts are hits from its
+// first step. Nothing is evicted for them: they take what the budget leaves free, and they sit at the
+// cold end. Until a step hits one it is a guess, evicted before anything a step used (evict_to_budget),
+// the least decoded first.
+size_t
+ExpertStreamSource::warm(const std::vector<uint32_t> & hot, const std::function<bool()> & stop, uint64_t & bytes) {
+    bytes = 0;
+    if (!active_ || cache_max_ == 0 || hot.empty() || fatal_.load(std::memory_order_acquire)) return 0;
+    // Nothing is in flight at load. A batch an overlapped load left draining (load_all's surplus)
+    // would share jobs_ with this one, so it is waited out, as the next load would.
+    {
+        std::unique_lock<std::mutex> lk(io_mtx_);
+        io_cv_done_.wait(lk, [&] { return done_cnt_ == batch_njobs_ || io_stop_; });
+        if (io_stop_) return 0;
+    }
+    quiesce_spec();
+    // The hottest first, as long as the next one fits in what the budget leaves free.
+    std::vector<int32_t> picked;
+    std::vector<std::vector<int>> by_layer((size_t) n_layer_);
+    size_t room = cache_max_ > cresident_ ? cache_max_ - cresident_ : 0;
+    for (const uint32_t k : hot) {
+        const int il = (int) (k >> 16), e = (int) (k & 0xffffu);
+        if (il >= n_layer_ || !layers_[il].bound || e >= n_expert_) continue;
+        const int32_t id = il * n_expert_ + e;
+        if (cvalid_[id]) continue;
+        const size_t b = entry_bytes(il);
+        if (b > room) break;
+        room -= b;
+        picked.push_back(id);
+        by_layer[(size_t) il].push_back(e);
+    }
+    size_t n = 0;
+    bool full = false;
+    for (int il = 0; il < n_layer_ && !full; ++il) {
+        std::vector<int> & es = by_layer[(size_t) il];
+        if (es.empty()) continue;
+        if (stop && stop()) break;
+        std::sort(es.begin(), es.end());
+        // Entered before the reads, as a miss is (touch_entry): committed and resident. A commit the
+        // system refuses, or a budget a refused pin shrank, ends the warm with what is in.
+        size_t k = 0;
+        for (; k < es.size(); ++k) {
+            const int32_t id = il * n_expert_ + es[k];
+            if (cresident_ + entry_bytes(il) > cache_max_) break;
+            bool ok = true;
+            for (int p = 0; p < ExpertLayout::max_slots && ok; ++p)
+                ok = commit_proj_pages(il, es[k], p);
+            if (!ok) {
+                release_entry_pages(id);
+                break;
+            }
+            cvalid_[id] = 1;
+            cspec_[id] = 0;
+            cwarm_[id] = 1;
+            ++cwarm_n_;
+            cresident_ += entry_bytes(il);
+            lru_push_back(id);
+            disc_.used(id, cgen_);
+        }
+        full = k < es.size();
+        es.resize(k);
+        if (es.empty()) break;
+        // Projection-major, experts ascending: the file order. Neighbours share one read as far as a
+        // lane's bounce holds without growing; an entry's slot sits at its slice's offset in the
+        // layer's buffer, as in the file, so a run is one copy.
+        const LayerExperts & L = layers_[il];
+        jobs_.clear();
+        for (int p = 0; p < ExpertLayout::max_slots; ++p) {
+            const uint64_t slice = L.proj[p].nb2;
+            if (slice == 0) continue; // absent slot in a fused layout
+            for (size_t i = 0; i < es.size();) {
+                size_t j = i + 1;
+                while (j < es.size() && es[j] == es[j - 1] + 1 && (uint64_t) (j - i + 1) * slice <= max_slice_)
+                    ++j;
+                const uint64_t e0 = (uint64_t) es[i];
+                jobs_.push_back({(char *) lbuf_[p][il] + e0 * slice, L.proj[p].file_off + e0 * slice,
+                                 (uint64_t) (j - i) * slice, -1, (int16_t) L.proj[p].file_idx, (int32_t) e0,
+                                 (int16_t) il, (int8_t) p, 0});
+                i = j;
+            }
+        }
+        if (!read_batch(jobs_.size())) {
+            // Entries the failed batch made resident hold bytes nobody read: the run ends here, as a
+            // failed load ends it (load_layer).
+            fatal_.store(true, std::memory_order_release);
+            log_printf(LogLevel::Error, "expert cache warm: a read of layer %d failed", il);
+            return n;
+        }
+        n += es.size();
+        bytes += (uint64_t) es.size() * entry_bytes(il);
+    }
+    // The warmed entries at the cold end in the record's order, the hottest nearest the used ones.
+    for (const int32_t id : picked)
+        if (cvalid_[id]) {
+            lru_unlink(id);
+            lru_push_back(id);
+        }
+    evict_to_budget(/*spare_current=*/false);
+    // The I/O trace is the steps': a row is stamped with the step it is drained after, so the warm's
+    // reads would land on the first one. They are the load's, which logs them on its own line.
+    if (io_trace_on_) {
+        std::lock_guard<std::mutex> lk(io_trace_mtx_);
+        io_trace_rows_.clear();
+    }
+    return n;
 }
 
 // ── overlap load: publish the routed reads, mark readiness, return without waiting ──────
@@ -1959,6 +2104,9 @@ IExpertSource::Stats ExpertStreamSource::stats() const {
     s.evictions = evictions_;
     s.rereads = rereads_;
     s.cold_admits = cold_admits_;
+    s.warm_hits = warm_hits_;
+    s.warm_evicted = warm_evicted_;
+    s.warm_unused = (long long) cwarm_n_;
     s.drain_wait_seconds = drain_wait_ns_ / 1e9;
     s.adopt_wait_seconds = adopt_wait_ns_ / 1e9;
     s.dense_resident_frac = dense_.resident_frac();

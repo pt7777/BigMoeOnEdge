@@ -92,6 +92,10 @@ struct MeasuredKnobs {
     // seconds the fill took. 0 where no load warmed one. The plan prices the next warm at this rate.
     int warm_experts = 0;
     double warm_s = 0.0;
+    // The same for the expert cache in this streamer's memory (planner.cpp, choose_host_cache_warm):
+    // the experts the last warm of it read from the file at load and the seconds that took.
+    int cache_warm_experts = 0;
+    double cache_warm_s = 0.0;
     // Whether a model held whole drafts with its own MTP block, decided across loads (planner.cpp,
     // choose_spec): the decode rate with the head drafting and without, in tokens per second as a
     // person reads them (accepted tokens over the time spent, the draft's own passes included), 0 when

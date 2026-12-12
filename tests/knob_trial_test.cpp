@@ -372,6 +372,35 @@ int main() {
                       std::fabs(k->warm_s - 1.25) < 1e-9,
                   "record: the last warm of a device cache reads back");
         }
+        // What the last warm of the host's expert cache cost: kept, read back, and merged with the latest
+        // one; a warm that read no expert keeps what was measured.
+        {
+            MeasuredKnobs hm;
+            hm.hardware = a.hardware;
+            hm.engine = a.engine;
+            hm.cache_warm_experts = 350;
+            hm.cache_warm_s = 2.5;
+            std::vector<MeasuredKnobs> hr = back;
+            keep_measured_knobs(hr, hm);
+            MeasuredKnobs newer = hm;
+            newer.cache_warm_experts = 400;
+            newer.cache_warm_s = 3.25;
+            keep_measured_knobs(hr, newer);
+            MeasuredKnobs none = hm;
+            none.cache_warm_experts = 0;
+            none.cache_warm_s = 0.0;
+            keep_measured_knobs(hr, none);
+            std::vector<MeasuredKnobs> hback;
+            const MeasuredKnobs * k = nullptr;
+            check(parse_measured_knobs(format_measured_knobs(hr), hback, err) &&
+                      (k = find_measured_knobs(hback, a.hardware, "0.35.1")) && k->cache_warm_experts == 400 &&
+                      std::fabs(k->cache_warm_s - 3.25) < 1e-9,
+                  "record: the last warm of the host's expert cache reads back, the latest kept");
+        }
+        check(!parse_measured_knobs("bmoe-measured-knobs 1\nhardware=a engine=b cache_warm_experts=-1\n", bad, err),
+              "record: a negative warm count is refused");
+        check(!parse_measured_knobs("bmoe-measured-knobs 1\nhardware=a engine=b cache_warm_s=-0.5\n", bad, err),
+              "record: a negative warm time is refused");
         MeasuredKnobs w3 = w1;
         w3.width_narrow = 1024;
         w3.wide_prefill_tps = 0.0;

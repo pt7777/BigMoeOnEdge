@@ -617,6 +617,18 @@ std::vector<ParamDesc> build() {
         t.push_back(d);
     }
     {
+        ParamDesc d = row("cache-warm", "Expert cache warmed at load", G::Cache, L::Experimental,
+                          "Fill the expert cache at load with the experts this model used most before. Needs the "
+                          "routing record.");
+        d.type = ParamType::Bool;
+        d.flag.clear();
+        d.switches = {{"--cache-warm", "true"}, {"--no-cache-warm", "false"}};
+        bind_bool(d, [](RunConfig & c) -> bool & { return c.moe.cache_warm; });
+        d.details = "Experimental. The plan sets it where a short session would otherwise read those experts one miss "
+                    "at a time in its first answers.";
+        t.push_back(d);
+    }
+    {
         ParamDesc d = row("device-cache-read-ahead", "Device cache read-ahead", G::Cache, L::Experimental,
                           "With a device expert cache, fetch this many predicted experts per token for the next layer "
                           "early. 0 is off.");

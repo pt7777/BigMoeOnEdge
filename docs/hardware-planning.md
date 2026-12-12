@@ -1477,6 +1477,57 @@ touches are not weighed against a placement that has none. Before this, a warm f
 call stays its own decision across loads, on that side (`plan.host-call`), timed only by a load that
 does not draft: a load with a draft serves the lookup a plain load serves.
 
+### The host expert cache warmed at load
+
+EXPERIMENTAL (`cache-warm`, `plan.host-cache-warm` and `open.host-cache-warm` in
+[decision-tree.md](decision-tree.md)).
+
+The host expert cache starts empty and fills on its misses too: each miss is read from the model file
+inside a decode step, one layer's experts at a time with the step waiting on the reads. On a box
+reading a SATA drive, the first answers of a model several times its memory decoded about three times
+slower than a stock load that maps the file and reads it whole (#802). So the host cache is warmed the
+way the device cache is, from the same routing record and on the same terms, with the file as the
+miss path.
+
+`--auto` warms it at load (`cache-warm`, `choose_host_cache_warm`) with what the model's own
+routing record decoded most often (`hottest_experts`), hottest first, up to the cache's budget. It
+does so where the record says the cold misses are first touches and the fill costs no more than they
+would:
+- **what a warm holds:** the hottest whole experts the cache's bytes take;
+- **what it saves:** those bytes as misses inside the steps, at the share of the record's cold misses
+  at this cache that are first touches (its decoded experts' bytes over its missed bytes, capped at
+  1, an upper bound since some were first seen in the prompt);
+- **what it costs:** the same bytes at the rate the last warm here read them
+  (`MeasuredKnobs::cache_warm_experts`, `cache_warm_s`), or, before any warm, at the rate the storage
+  probe measured for one expert slice on the streamer's lanes. Both reads move the same bytes from
+  the same file on the same lanes, so a fill priced inside the margin of what it saves is taken: it
+  moves them out of the steps.
+
+The pin works like on every knob: `--no-cache-warm` holds the warm off where a plan would take it,
+and `--cache-warm` holds it on where the record has a list, without the price test.
+
+Slots of a prefill device that take turns with the cache (`prefill-slots-on-demand`) take its coldest
+entries before each prompt the device computes, and the warm sits at the cold end. So the warm holds, and
+reads, only what the cache keeps beside them.
+
+The cache is not warmed without a record: there is nothing to warm with. It is not priced where no
+rate has been measured for the file's reads: there is nothing to weigh the fill by. And it is not
+priced where the record's misses at this cache are mostly its size, not first touches: filling it
+would read bytes the steps would not have missed anyway.
+
+At load (`open.host-cache-warm`), the last step before the session is ready and once nothing at load
+moves the cache's budget any more (after `fit_cache_to_free`), the streamer reads the listed experts
+a layer per batch, in file order on every I/O lane, neighbouring experts of a projection merged into
+one read as far as a lane's bounce buffer already holds. The warmed entries go to the cold end of the
+LRU, so real misses push them out first until a step uses one. What it read, the MiB and the seconds
+are logged, and the experts and the seconds go in the record, for the next plan to price the next
+warm at.
+
+The warm runs at load and not on the speculative `--prefetch` path because every real load cancels
+the reads `--prefetch` has queued (`quiesce_spec`): a read queued at open would be dropped by the
+first request. And like every planner rule, the warm runs only where a plan is made (`--auto`);
+without a plan nothing sets the list.
+
 ### A streamed model on a device that shares memory
 
 EXPERIMENTAL (`shared_device_cache`, `plan.shared-cache` in [decision-tree.md](decision-tree.md)).

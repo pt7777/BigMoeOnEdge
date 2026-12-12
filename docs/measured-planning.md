@@ -584,6 +584,11 @@ side but the rate the next plan prices a warm at
 times, it is kept at what it decoded less the rate probe's settling window, so both sides are compared once
 their cache is warm.
 
+The record also keeps what the last warm of the host expert cache cost (`cache_warm_experts`,
+`cache_warm_s`), the same for the cache in the streamer's memory: the experts the last warm read from
+the model file at load and the seconds that took
+([hardware-planning.md](hardware-planning.md#the-host-expert-cache-warmed-at-load)).
+
 A load that drafts times no side but the draft's own (`spec_tps`, `drafter_tps`). Its tokens per second
 count the drafts its verifies accepted, so its rate compares with no side timed without them: on a rented
 24 GB card an n-gram load recorded 151.6 tok/s for the file's mapping against 105.3 for the experts' copy,

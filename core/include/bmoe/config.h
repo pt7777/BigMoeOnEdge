@@ -94,6 +94,17 @@ struct MoeStreamConfig {
     // device whose free RAM it cannot know in advance; it does not chase memory pressure afterwards.
     // Mutually exclusive with an explicit cache_mb > 0. See docs/cache-sizing.md.
     bool cache_auto = false;
+    // Warm: the load fills the cache with the experts the model's own routing record decoded most
+    // often, hottest first, up to its budget, before it is ready (ExpertStreamSource::warm). They are
+    // read in file order on every I/O lane at once, a layer at a time, rather than one miss at a time
+    // inside the first answers. A short session's misses are then the experts the record never
+    // decoded, not first touches. The plan sets it where the record says the cold misses are first
+    // touches and the fill costs no more than they would (choose_host_cache_warm); without the
+    // record's list there is nothing to warm with.
+    bool cache_warm = false;
+    // The experts it warms with, (layer << 16) | expert, hottest first: the plan's, from the record
+    // (ModelProfile::hottest), never a parameter.
+    std::shared_ptr<const std::vector<uint32_t>> cache_warm_experts;
 
     // Experts COMPUTED on a device, from a cache of them in its memory, in MiB; 0 is off. The
     // layers go to the device and their experts stay in this streamer's host memory, and llama.cpp's

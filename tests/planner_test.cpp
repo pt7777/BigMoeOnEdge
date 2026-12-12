@@ -2631,6 +2631,33 @@ int main() {
         // The expert slots take turns with the cache: it is idle exactly when they are busy, so
         // they are not charged to decode. What the cache gives up is only what stays.
         check(on.config.prefill.slots_on_demand, "prefill: a plan arms slots that take turns with the cache");
+        // A host cache warm beside them: before each prompt the device computes, the slots take the cache's
+        // coldest entries, where the warm sits, so it holds and reads only what the cache keeps beside them
+        // (planner.cpp prefill_need: the slots' expert layers and two layers' dense weights).
+        {
+            ModelProfile mr = mm;
+            mr.hit_curve.measured = true;
+            mr.hit_curve.decode_tokens = 256;
+            mr.hit_curve.points = {{0, 0.0}, {1 * MiB, 0.98}};
+            auto keys = std::make_shared<std::vector<uint32_t>>();
+            for (uint64_t b = 4 * MiB, i = 0; i < (uint64_t) mr.n_layer * (uint64_t) mr.n_expert; b += 4 * MiB, ++i) {
+                keys->push_back((uint32_t) ((i % mr.n_layer) << 16 | (i / mr.n_layer)));
+                mr.hottest.cum_bytes.push_back(b);
+            }
+            mr.hottest.keys = keys;
+            const Plan w = plan_run(base_cfg(), machine(1500.0, Tri::Yes), mr, PlanRequest{});
+            const Decision * cw = find(w, "cache-warm");
+            const uint64_t lent = (uint64_t) std::max(1, w.config.prefill.slots) * mr.largest_expert_layer_bytes +
+                                  2 * mr.largest_layer_dense_bytes;
+            const uint64_t cache = (uint64_t) w.config.moe.cache_mb << 20;
+            size_t n = 0;
+            mr.hottest.held_bytes(cache > lent ? cache - lent : 0, &n);
+            check(w.config.prefill.slots_on_demand && w.config.moe.cache_warm && w.config.moe.cache_warm_experts &&
+                      w.config.moe.cache_warm_experts->size() == n && n < keys->size() && cw &&
+                      cw->reason.find("borrow") != std::string::npos,
+                  "prefill: a host cache warm beside slots that take turns with the cache reads what it keeps",
+                  cw ? cw->reason : "none");
+        }
         check(row && row->locked && row->bytes == stays && !row->in_turn,
               "prefill: what stays for the session is a row",
               row ? std::to_string((unsigned long long) (row->bytes >> 20)) + " MiB" : "no row");
@@ -4704,6 +4731,92 @@ int main() {
             const Plan none = plan_run(base_cfg(), card, model, half, PlanRequest{}, PlannerPolicy::defaults());
             check(!none.config.moe.device_cache_warm && !find(none, "device-cache-warm"),
                   "cache warm: no record, no warm");
+        }
+
+        // The host's expert cache warmed at load from the model's routing record (choose_host_cache_warm), on
+        // a plan that streams the experts on the cores with a cache: where the record's cold misses are first
+        // touches and the read at load costs no more than they would.
+        {
+            const ModelProfile hm = moe_model();
+            const auto with_record = [&](double hit, uint64_t set) {
+                ModelProfile w = hm;
+                w.hit_curve.measured = true;
+                w.hit_curve.decode_tokens = 256;
+                w.hit_curve.points = {{0, 0.0}, {1 * MiB, hit}};
+                auto keys = std::make_shared<std::vector<uint32_t>>();
+                const uint64_t each = 4 * MiB;
+                for (uint64_t b = each, i = 0; b <= set; b += each, ++i) {
+                    keys->push_back((uint32_t) ((i % hm.n_layer) << 16 | (i / hm.n_layer)));
+                    w.hottest.cum_bytes.push_back(b);
+                }
+                w.hottest.keys = keys;
+                return w;
+            };
+            const uint64_t routed = hm.group(WeightGroup::Experts).bytes_per_token;
+            // Cold, 2% of 256 tokens' experts missed: fewer bytes than the record decoded, so first touches.
+            const ModelProfile touches = with_record(0.98, std::max<uint64_t>(8 * GiB, 6 * routed));
+            const Plan on = plan_run(base_cfg(), desktop(), touches, PlanRequest{});
+            const Decision * cw = find(on, "cache-warm");
+            check(on.config.moe.enabled && on.config.moe.cache_mb > 0 && on.config.moe.cache_warm &&
+                      on.config.moe.cache_warm_experts == touches.hottest.keys && cw && cw->value == "on",
+                  "host cache warm: first touches, the cache's misses are the record's decoded experts",
+                  cw ? cw->reason : "none");
+            // Half of them missed, from a small decoded set: the misses are the cache's size.
+            const ModelProfile capacity = with_record(0.5, 64 * MiB);
+            const Plan size = plan_run(base_cfg(), desktop(), capacity, PlanRequest{});
+            cw = find(size, "cache-warm");
+            check(!size.config.moe.cache_warm && !size.config.moe.cache_warm_experts && cw && cw->value == "off",
+                  "host cache warm: misses of a cache too small for its routing, no warm", cw ? cw->reason : "none");
+            // No measured rate for the file's reads: there is no price to weigh the fill by.
+            HardwareProfile nocurve = desktop();
+            nocurve.storage.rate_curve.clear();
+            const Plan un = plan_run(base_cfg(), nocurve, touches, PlanRequest{});
+            cw = find(un, "cache-warm");
+            check(!un.config.moe.cache_warm && cw && cw->value == "off" &&
+                      cw->brief.find("unmeasured") != std::string::npos,
+                  "host cache warm: no measured storage rate, no warm", cw ? cw->brief : "none");
+            // The last warm here read far slower than the probed miss path: the misses move the same bytes
+            // from the same file, so they would have cost that too, and the warm stays.
+            ModelProfile slow = touches;
+            slow.knobs.cache_warm_experts = 100;
+            slow.knobs.cache_warm_s = 60.0;
+            const Plan sl = plan_run(base_cfg(), desktop(), slow, PlanRequest{});
+            cw = find(sl, "cache-warm");
+            check(sl.config.moe.cache_warm && cw && cw->source == Source::Measured,
+                  "host cache warm: first touches, a read measured slower than the probed misses still made",
+                  cw ? cw->reason : "none");
+            // Half of the cold misses first touches and a read measured dearer than the misses: no warm.
+            ModelProfile part_slow = with_record(0.98, (uint64_t) (0.02 * 256 * (double) routed / 2));
+            part_slow.knobs.cache_warm_experts = 100;
+            part_slow.knobs.cache_warm_s = 60.0;
+            const Plan ps = plan_run(base_cfg(), desktop(), part_slow, PlanRequest{});
+            cw = find(ps, "cache-warm");
+            check(!ps.config.moe.cache_warm && cw && cw->value == "off",
+                  "host cache warm: half the misses first touches, a dear read: no warm", cw ? cw->reason : "none");
+            // The caller's choice stands; set on, the record's list is what it warms with.
+            RunConfig mine = base_cfg();
+            mine.moe.cache_warm = true;
+            PlanRequest pinned;
+            pinned.pinned = {"cache-warm"};
+            const Plan pi = plan_run(mine, desktop(), capacity, pinned);
+            check(pi.config.moe.cache_warm && pi.config.moe.cache_warm_experts == capacity.hottest.keys &&
+                      !find(pi, "cache-warm"),
+                  "host cache warm: pinned on, the record's experts are what it warms with");
+            // Pinned off, the cache stays cold and the plan says nothing about it.
+            const Plan co = plan_run(base_cfg(), desktop(), touches, pinned);
+            check(!co.config.moe.cache_warm && !co.config.moe.cache_warm_experts && !find(co, "cache-warm"),
+                  "host cache warm: pinned off, cold and no decision");
+            // No record: nothing to warm with, and nothing said.
+            const Plan none = plan_run(base_cfg(), desktop(), hm, PlanRequest{});
+            check(!none.config.moe.cache_warm && !find(none, "cache-warm"), "host cache warm: no record, no warm");
+            // A ceiling under the token cycle streams with the cache off: no cache to warm, nothing said.
+            RunConfig ceil = base_cfg();
+            ceil.moe.cache_ceil_mb = 512;
+            const Plan cc = plan_run(ceil, desktop(), touches, PlanRequest{});
+            check(cc.config.moe.enabled && cc.config.moe.cache_mb == 0 && !cc.config.moe.cache_warm &&
+                      !find(cc, "cache-warm"),
+                  "host cache warm: a ceiling under the token cycle leaves no cache to warm",
+                  std::to_string(cc.config.moe.cache_mb));
         }
 
         // The projector goes on the device with every layer: its bytes come off the card's spare

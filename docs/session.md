@@ -1,7 +1,8 @@
 # Session mode
 
 A fresh `bmoe-cli` process per prompt re-pays two fixed costs every time: the model load (tens
-of seconds for a >RAM model) and the expert-cache warm-up ramp (the LRU cache starts empty, so
+of seconds for a >RAM model) and the expert-cache warm-up ramp (the LRU cache starts empty — unless
+the plan warmed it at load from the model's routing record, `--cache-warm` — so
 the first tokens miss often and read far more from flash than the steady state — see
 [benchmarks.md](benchmarks.md)). Streaming was meant to avoid exactly this kind of repeated work.
 

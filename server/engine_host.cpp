@@ -100,14 +100,22 @@ std::string engine_message(const std::string & message) {
 // no UI watching its event stream, and the question "how much did it read, how fast did it go" is
 // otherwise unanswerable afterwards. The figures are the summary's (docs/telemetry.md names them).
 static void log_answer(const RunSummary & sum, bool cancelled) {
+    // What became of the load's warm so far (MoeStreamConfig::cache_warm), only where one ran: whether
+    // the experts it read were the ones the requests used is what the warm's price cannot see.
+    const long long warmed = sum.cache_warm_hits + sum.cache_warm_evicted + sum.cache_warm_unused;
+    const std::string warm = warmed > 0 ? ", warm experts " + std::to_string(sum.cache_warm_hits) + " hit, " +
+                                              std::to_string(sum.cache_warm_evicted) + " evicted unhit, " +
+                                              std::to_string(sum.cache_warm_unused) + " waiting"
+                                        : "";
     log_printf(LogLevel::Info,
                "answer%s: %d tokens at %.1f tok/s, prompt %d tokens prefilled in %.1f s (%.0f tok/s, %.0f MiB "
-               "read), context %d tokens, experts %.0f MiB read%s",
+               "read), context %d tokens, experts %.0f MiB read%s%s",
                cancelled ? " (cancelled)" : "", sum.n_generated, sum.tokens_per_second, sum.n_prompt,
                sum.prefill_seconds, sum.prefill_seconds > 0 ? sum.n_prompt / sum.prefill_seconds : 0.0,
                sum.prefill_read_mib, sum.n_past, sum.moe_read_mib,
                sum.cache_hit_pct >= 0 ? (", cache hit " + std::to_string((int) (sum.cache_hit_pct + 0.5)) + "%").c_str()
-                                      : "");
+                                      : "",
+               warm.c_str());
 }
 
 static void log_context_cut(int n_ctx, int asked, int given) {

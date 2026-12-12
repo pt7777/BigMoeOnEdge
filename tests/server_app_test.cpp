@@ -291,6 +291,8 @@ struct Script {
     int held_plan = 0;
     int released_plan = 0;
     int plan_gate_timeouts = 0;
+    // The warm list the last session opened with: its length, -1 for none.
+    long opened_warm = -2;
 
     int hold_next_plan() {
         std::lock_guard<std::mutex> lk(m);
@@ -449,8 +451,9 @@ int main() {
     Script sc;
     Turns turns;
     ServerSeams seams;
-    seams.open_session = [&](const SessionConfig &, std::string & error) -> std::unique_ptr<HostedSession> {
+    seams.open_session = [&](const SessionConfig & cfg, std::string & error) -> std::unique_ptr<HostedSession> {
         std::lock_guard<std::mutex> lk(sc.m);
+        sc.opened_warm = cfg.moe.cache_warm_experts ? (long) cfg.moe.cache_warm_experts->size() : -1;
         if (sc.fail_next_opens > 0) {
             --sc.fail_next_opens;
             ++sc.open_failures;
@@ -477,7 +480,8 @@ int main() {
         p.ok = true;
         p.hardware = "0123456789abcdef";
         p.body = json{{"available", true}, {"model", cfg.model_path}, {"script_plan", serial}};
-        p.values = {{"trial-device-cache", "1"}};
+        // And a warm it turned on: which experts it reads is the plan's, from the record, in no value.
+        p.values = {{"trial-device-cache", "1"}, {"cache-warm", "true"}};
         if (held) {
             p.values["ctx-size"] = "16384";
             // An accepted auto plan would arm an unconfirmed verdict before the opener runs.
@@ -488,6 +492,8 @@ int main() {
         basis->cfg = cfg;
         basis->facts.plan.config = cfg;
         basis->facts.plan.config.trial.device_tier = 1;
+        basis->facts.plan.config.moe.cache_warm_experts =
+            std::make_shared<const std::vector<uint32_t>>(std::vector<uint32_t>{(3u << 16) | 7u, 5u, (1u << 16) | 2u});
         p.basis = basis;
         return p;
     };
@@ -591,6 +597,8 @@ int main() {
     check(wait_info(cli, ready) && opened() == 1 && plans() == 1,
           "the model named at launch is planned once and opened once");
     check(config_value(cli, "trial-device-cache") == "1", "it runs the plan as made, the side it names included");
+    check(sc.wait([&] { return sc.opened_warm == 3; }),
+          "the warm the plan turned on opens with the plan's experts, which no setting carries");
     check(chat(cli) == 200 && chat(cli) == 200 && opened() == 1 && plans() == 1 &&
               get_json(cli, "/api/info").value("state", "") == "ready",
           "the first answers come from that load: no model is opened to try a side, none reopened");

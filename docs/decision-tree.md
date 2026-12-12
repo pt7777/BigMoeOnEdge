@@ -288,6 +288,7 @@ flowchart TD
     srv_load_other_side["<b>srv.load.other-side</b><br/>A plan that names a side gets its other side"]
     srv_plan_other_same["<b>srv.plan.other-same</b><br/>The re-plan chose the same side: no fallback"]
     srv_load_streamable["<b>srv.load.streamable</b><br/>A dense model loads mapped unless streaming is pinned"]
+    srv_load_warm_lists["<b>srv.load.warm-lists</b><br/>The plan's warm lists go with the load it opens"]
     srv_load_fallback["<b>srv.load.fallback</b><br/>Give the answer check a configuration to fall back to"]
     srv_load_prefill_unconfirmed["<b>srv.load.prefill-unconfirmed</b><br/>Mark a planned prefill device unconfirmed"]
     srv_load_with_other["<b>srv.load.with-other</b><br/>Load, with the other side as a fallback"]
@@ -350,7 +351,8 @@ flowchart TD
     srv_autoload -.-> srv_config_paths
     srv_config_paths -.-> srv_load_auto
     srv_load_auto -.-> srv_load_streamable
-    srv_load_streamable -.-> srv_load_fallback
+    srv_load_streamable -.-> srv_load_warm_lists
+    srv_load_warm_lists -.-> srv_load_fallback
     srv_load_fallback -.-> srv_load_prefill_unconfirmed
     srv_load_prefill_unconfirmed -.-> srv_load_with_other
     srv_load_with_other -.-> srv_request_model
@@ -479,6 +481,17 @@ flowchart TD
 - A file whose header reads as not-MoE turns streaming off. Then `drop_streaming_only` clears:
   overlap, two-wave, the predictors, route-ahead, row streaming and the overlap trial.
 - A file that cannot be read (empty arch) keeps streaming on, and the engine decides.
+
+#### `srv.load.warm-lists` — The plan's warm lists go with the load it opens
+- parent: —
+- code: `server/http_server.cpp` · `carry_plan_lists`
+- condition: `if (to.model_path != plan.model_path) return;`
+- condition: `if (to.moe.cache_warm) to.moe.cache_warm_experts = plan.moe.cache_warm_experts;`
+- condition: `if (to.moe.device_cache_warm) to.moe.device_cache_warm_experts = plan.moe.device_cache_warm_experts;`
+- A load is rebuilt from parameter values, and no parameter holds which experts a cache starts with
+  (`plan.host-cache-warm`, `plan.cache-warm`). For the plan's own model, each list goes with its switch
+  when that is still on: to the load, to its fallback half, and to the other side `srv.loader.fallback` opens.
+- Another model, or a switch turned off: no list, and `open.host-cache-warm` / the device warm read nothing.
 
 #### `srv.load.fallback` — Give the answer check a configuration to fall back to
 - parent: —
@@ -770,6 +783,7 @@ flowchart TD
     plan_shared_cache["<b>plan.shared-cache</b><br/>Shared memory: a streamed model's experts computed on the device, from a cache filled in place [EXPERIMENTAL]"]
     plan_record_unstreamed["<b>plan.record-unstreamed</b><br/>A run that does not stream records its routing where no record exists"]
     plan_cache_warm["<b>plan.cache-warm</b><br/>A device expert cache warmed at load from the model's routing record [EXPERIMENTAL]"]
+    plan_host_cache_warm["<b>plan.host-cache-warm</b><br/>The host expert cache warmed at load from the model's routing record [EXPERIMENTAL]"]
     plan_failed_width["<b>plan.failed-width</b><br/>A device that failed under the graph is handed half its width"]
     plan_unplannable["<b>plan.unplannable</b><br/>Nothing to plan: unknown model, dense model, unknown memory"]
     plan_tier["<b>plan.tier</b><br/>Device memory as a tier of the expert cache"]
@@ -848,7 +862,8 @@ flowchart TD
     plan_held_whole -.-> plan_shared_cache
     plan_shared_cache -.-> plan_record_unstreamed
     plan_record_unstreamed -.-> plan_cache_warm
-    plan_cache_warm -.-> plan_failed_width
+    plan_cache_warm -.-> plan_host_cache_warm
+    plan_host_cache_warm -.-> plan_failed_width
     plan_failed_width -.-> plan_unplannable
     plan_unplannable -.-> plan_tier
     plan_tier -.-> plan_width
@@ -1121,6 +1136,25 @@ flowchart TD
   per byte: a miss moves the same bytes from the same place. The fill inside the margin of what it saves → on, with
   the record's list (`device_cache_warm_experts`), on the load that times the cache's side too.
   Otherwise → off.
+
+#### `plan.host-cache-warm` — The host expert cache warmed at load from the model's routing record [EXPERIMENTAL]
+- parent: —
+- code: `core/src/plan/planner.cpp` · `choose_host_cache_warm`
+- condition: `if (!c.moe.enabled || c.moe.cache_mb <= 0 || m.hottest.empty() || !m.hit_curve.measured) return;`
+- Asked by `plan_run` right after `plan.cache-warm`, on any plan with a host expert cache and a
+  routing record of the model's own (`ModelProfile::hottest`, `hottest_experts`). `cache-warm`
+  pinned → the caller's, with the record's experts where it is on.
+- Slots of a prefill device that take turns with the cache (`slots_on_demand`) take its coldest entries
+  before each prompt the device computes, where the warm sits → the warm holds what the cache keeps beside
+  them (`prefill_need`), and its list is cut to that.
+- The file's reads unmeasured (no rate for one expert slice on the streamer's lanes) → off.
+- Priced: the hottest experts the cache holds, filled at load at the last warm's measured rate
+  (`MeasuredKnobs::cache_warm_experts`, `cache_warm_s`), or on the file at the storage probe's rate
+  before any, against the same bytes read as misses inside the steps, at the share of the record's
+  cold misses that are first touches (its decoded experts' bytes over its missed bytes, capped at 1).
+  The saving is never priced below the fill's measured rate per byte: a miss moves the same bytes from
+  the same file. The fill inside the margin of what it saves → on, with the record's list
+  (`cache_warm_experts`). Otherwise → off.
 
 #### `plan.failed-width` — A device that failed under the graph is handed half its width
 - parent: —
@@ -1680,6 +1714,7 @@ flowchart TD
     open_prefill_confirm["<b>open.prefill.confirm</b><br/>Check the prefill device's answers"]
     open_prefill_record["<b>open.prefill-record</b><br/>What came of the prefill device, for this model's record"]
     open_cache_fit["<b>open.cache-fit</b><br/>The cache is fitted to what is free once open"]
+    open_host_cache_warm["<b>open.host-cache-warm</b><br/>The host expert cache filled at load [EXPERIMENTAL]"]
     open_trials["<b>open.trials</b><br/>Which knobs this load times"]
     open_stopped["<b>open.stopped</b><br/>One stop predicate for every placement and opening stage"]
     open_attempt_before["<b>open.attempt.before</b><br/>Native fallbacks inherit the outer open's flag"]
@@ -1780,7 +1815,8 @@ flowchart TD
     open_device_cache -.-> open_prefill_open
     open_prefill_open -.-> open_prefill_record
     open_prefill_record -.-> open_cache_fit
-    open_cache_fit -.-> open_trials
+    open_cache_fit -.-> open_host_cache_warm
+    open_host_cache_warm -.-> open_trials
     open_trials -.-> open_stopped
     open_stopped -.-> open_steps
 ```
@@ -2326,6 +2362,17 @@ flowchart TD
 - code: `core/src/engine/session.cpp` · `Session::Impl::fit_cache_to_free`
 - condition: `if (!moe.enabled || !moe.cache_brake || source.cache_budget() == 0) return;`
 - Whether or not the kernel may drop the cache's entries, the budget becomes what the cache holds plus what is free less the plan's minimum margin, never under the floor (`CacheBrake::fitted`), before the first prompt fills it (#817).
+
+#### `open.host-cache-warm` — The host expert cache filled at load [EXPERIMENTAL]
+- parent: —
+- code: `core/src/engine/session.cpp` · `Session::open_placed`
+- condition: `if (cfg.moe.enabled && cfg.moe.cache_warm && cfg.moe.cache_warm_experts && !cfg.moe.cache_warm_experts->empty()) {`
+- The last step before ready, after `fit_cache_to_free`: `ExpertStreamSource::warm` reads the plan's
+  experts into the cache, hottest first, a layer per batch, in file order on every I/O lane,
+  neighbouring experts of a projection merged into one read as far as a lane's bounce buffer already
+  holds. The entries go to the cold end of the LRU, so real misses push them out first until a step
+  uses them. The experts read, the MiB and the seconds are logged, and the experts and the seconds go
+  in the record (`MeasuredKnobs::cache_warm_experts`, `cache_warm_s`).
 
 #### `open.trials` — Which knobs this load times
 - parent: —
@@ -2930,6 +2977,7 @@ flowchart TD
     tok_load_read["<b>tok.load.read</b><br/>Read inline or across lanes"]
     tok_load_async["<b>tok.load.async</b><br/>Overlap: queue the reads, let the matmul wait per expert"]
     tok_evict["<b>tok.evict</b><br/>Over budget: evict"]
+    tok_evict_warm["<b>tok.evict.warm</b><br/>Over budget: the warm's unhit guesses first"]
     tok_spec_quiesce["<b>tok.spec.quiesce</b><br/>Speculative reads before a load: adopt or cancel"]
     tok_prefetch["<b>tok.prefetch</b><br/>Queue a prefetch"]
     tok_pin["<b>tok.pin</b><br/>Lock the cache's pages while the lock fits"]
@@ -2949,6 +2997,7 @@ flowchart TD
     tok_load_stage -->|"misses"| tok_load_read
     tok_load -->|"overlap"| tok_load_async
     tok_load -->|"after the reads"| tok_evict
+    tok_evict -->|"a warm left entries no step hit"| tok_evict_warm
     tok_load -->|"each load"| tok_spec_quiesce
     tok_capture -.-> tok_arena
     tok_arena -.-> tok_rows
@@ -3117,10 +3166,12 @@ flowchart TD
 #### `tok.load.read` — Read inline or across lanes
 - parent: `tok.load.stage`
 - when: misses
-- code: `core/src/moe/expert_stream_source.cpp` · `ExpertStreamSource::load_layer`
-- condition: `if (io_threads_ <= 1 || njobs <= 1) {`
+- code: `core/src/moe/expert_stream_source.cpp` · `ExpertStreamSource::read_batch`
+- condition: `if (!overlap_ && (io_threads_ <= 1 || njobs <= 1)) {`
 - One lane, or one job → read on the eval thread.
-- Otherwise → the batch is published. The eval thread reads as lane 0 next to the workers.
+- Otherwise → the batch is published. The eval thread reads as lane 0 next to the workers; overlapped (only
+  the warm at load, `open.host-cache-warm`, reads through here then) lane 0 has a worker of its own, and the
+  caller waits for the batch.
 
 #### `tok.load.async` — Overlap: queue the reads, let the matmul wait per expert
 - parent: `tok.load`
@@ -3138,6 +3189,15 @@ flowchart TD
 - condition: `if (freq_half_life_ <= 0) {`
 - LRU → from the tail, never an entry this load staged. A cold batch evicts older entries first.
 - Decayed frequency → the lowest scores.
+
+#### `tok.evict.warm` — Over budget: the warm's unhit guesses first
+- parent: `tok.evict`
+- when: a warm left entries no step hit
+- code: `core/src/moe/expert_stream_source.cpp` · `ExpertStreamSource::evict_to_budget`
+- condition: `if (cwarm_n_ > 0) {`
+- From the cold end, every warmed entry no step has hit, before the policy picks: a prompt's cold
+  misses sit below the warm and score nothing either, so without it the prompt evicts its own reads.
+- Within budget after them → done. Otherwise → the policy below.
 
 #### `tok.spec.quiesce` — Speculative reads before a load: adopt or cancel
 - parent: `tok.load`

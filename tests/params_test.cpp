@@ -323,6 +323,14 @@ int main() {
     expect_flag({"--predict-log"}, [](const RunConfig & c) { return c.moe.predict_log; });
     expect_flag({"--predict-prefetch"}, [](const RunConfig & c) { return c.moe.predict_prefetch; });
     expect_flag({"--predict-spec-max", "0"}, [](const RunConfig & c) { return c.moe.predict_spec_max == 0; });
+    expect_flag({"--cache-warm"}, [](const RunConfig & c) { return c.moe.cache_warm; });
+    expect_flag({"--cache-warm", "--no-cache-warm"}, [](const RunConfig & c) { return !c.moe.cache_warm; });
+    {
+        const ParamDesc * cw = find_param("cache-warm");
+        check(cw && cw->group == ParamGroup::Cache && cw->type == ParamType::Bool &&
+                  cw->level == ParamLevel::Experimental,
+              "cache-warm: an experimental bool row of the cache group");
+    }
     // The planner's placement knobs, carried by the table so an applied plan keeps them.
     expect_flag({"--gpu-layers", "12"}, [](const RunConfig & c) { return c.n_gpu_layers == 12; });
     expect_flag({"--devices", "cpu"}, [](const RunConfig & c) { return c.device_use == bmoe::DeviceUse::CpuOnly; });

@@ -105,6 +105,10 @@
 //       device, == the fresh session, with the same control. (e) perplexity after the other
 //       conversation == in a fresh session, nll/top1 bit for bit, resident and with the device:
 //       every position's logits, so a leak that moves them without flipping a greedy token shows.
+//   G30 the host's expert cache warmed at load (MoeStreamConfig::cache_warm): the load reads the
+//       listed experts into the LRU cache before the first token, so the answer is the same run's
+//       without the warm (a), the same with overlap on (b), and the resident placement's (c). Each
+//       warm must have read experts: identity alone would pass if it had read none.
 //
 // G15 needs no separate "did it do anything" check of the G10 kind: the tensor is bound to
 // RESERVED address space, so a row the policy fails to fetch is not a slightly wrong weight but
@@ -315,6 +319,29 @@ static bool gen_warm(const RunConfig & c, std::string & out, bool & warmed, std:
     }
     out = r.generated_text;
     warmed = r.knobs.warm_experts > 0;
+    return true;
+}
+
+// The same for the host's expert cache warmed at load (MoeStreamConfig::cache_warm): whether the warm
+// read any expert, since identity alone would pass if it had read none.
+// `accounted`: every expert the warm read is hit, evicted unhit or still waiting, exactly once.
+// `evicted_unhit`: how many the run's own misses pushed out before a step hit them.
+static bool gen_warm_host(const RunConfig & c,
+                          std::string & out,
+                          bool & warmed,
+                          bool & accounted,
+                          long long & evicted_unhit,
+                          std::string & err) {
+    RunResult r = run(c);
+    if (!r) {
+        err = r.error;
+        return false;
+    }
+    out = r.generated_text;
+    warmed = r.knobs.cache_warm_experts > 0;
+    const RunSummary & s = r.summary;
+    accounted = s.cache_warm_hits + s.cache_warm_evicted + s.cache_warm_unused == r.knobs.cache_warm_experts;
+    evicted_unhit = s.cache_warm_evicted;
     return true;
 }
 
@@ -3153,6 +3180,63 @@ int main(int argc, char ** argv) {
             std::printf("[PASS] G26 real-layer probe: every device agrees with the host (%.2f s compute, %.2f s "
                         "with the device costs)\n",
                         t_layer, t_all);
+        }
+    }
+
+    // G30 — the host's expert cache warmed at load: ExpertStreamSource::warm reads the listed experts
+    // into the LRU cache before the first request, so the session's misses are the experts the warm
+    // did not reach. The cache holds fewer experts than the model has, so the warm fills it partway
+    // and stops there. The bytes it reads are the experts' own, so the answer must equal the same run
+    // without the warm and the resident placement's; overlap changes how the misses read, never what
+    // they read, so the same warm under overlap must agree too. No prefetch_sync: the warm reads on
+    // the real I/O lanes, as the run's own misses do.
+    {
+        // The same cache config as G2's streamc: a 2 MiB budget the whole expert bank does not fit.
+        RunConfig warmc = base(model);
+        warmc.moe.enabled = true;
+        warmc.moe.cache_mb = 2;
+        warmc.moe.force_cache = true;
+        warmc.moe.io_threads = 4;
+        RunConfig warm = warmc;
+        warm.moe.cache_warm = true;
+        warm.moe.cache_warm_experts = every_expert(model);
+        RunConfig warpo = warm;
+        warpo.moe.overlap = true;
+
+        std::string s_cold, s_warm, s_warmo;
+        bool warmed = false, warpo_warmed = false, accounted = false, warpo_accounted = false;
+        long long evicted_unhit = 0, warpo_evicted_unhit = 0;
+        bool ran = gen(warmc, s_cold, err);
+        if (ran) ran = gen_warm_host(warm, s_warm, warmed, accounted, evicted_unhit, err);
+        if (ran && have_hook)
+            ran = gen_warm_host(warpo, s_warmo, warpo_warmed, warpo_accounted, warpo_evicted_unhit, err);
+        if (!ran) {
+            std::printf("[FAIL] G30 a host cache warm run failed: %s\n", err.c_str());
+            ++fails;
+        } else {
+            fails += check("G30a host cache warmed at load == the same run without the warm", s_cold, s_warm);
+            if (!warmed) {
+                std::printf("[FAIL] G30a the warm read no expert\n");
+                ++fails;
+            }
+            // Every warmed expert is counted once: hit, evicted unhit or waiting. How many go unhit is
+            // the model's (a tiny model's prompt can touch them all), so it is printed, not checked.
+            if (!accounted) {
+                std::printf("[FAIL] G30a the warm's experts are not each counted once (hit, evicted unhit, waiting)\n");
+                ++fails;
+            } else {
+                std::printf("[PASS] G30a the warm's experts accounted, %lld evicted unhit\n", evicted_unhit);
+            }
+            if (have_hook) {
+                fails += check("G30b the same warm under overlap == the same run without the warm", s_cold, s_warmo);
+                if (!warpo_warmed || !warpo_accounted) {
+                    std::printf("[FAIL] G30b the warm under overlap read no expert or lost count of one\n");
+                    ++fails;
+                }
+            } else {
+                std::printf("[SKIP] G30b (the CPU backend here has no expert-ready hook)\n");
+            }
+            fails += check("G30c host cache warmed at load == resident", s_res, s_warm);
         }
     }
 

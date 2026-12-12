@@ -308,10 +308,11 @@ What follows from that:
 Dense weights default to `--dense-weights anon` — read once through O_DIRECT into anonymous
 memory, which is what actually removes the >RAM fault storm; the page-cache `warm` policy holds
 only near RAM, since past it the kernel reclaims the warmed pages back out from under the run
-([warmup-analysis.md](warmup-analysis.md)). The expert cache still fills from cold, so the first
-tokens pay for it and no warm-up flag can change that. Worth exploring: preloading experts by
-routing frequency rather than by arrival, and a cross-run persistent cache so a second session
-starts warm.
+([warmup-analysis.md](warmup-analysis.md)). The expert cache still fills from cold unless a plan has
+the load warm it from the model's routing record (`--cache-warm`, experimental, the device cache the
+same way; [hardware-planning.md](hardware-planning.md#the-host-expert-cache-warmed-at-load)) — and
+that needs a record, so a model's first run pays the ramp still. Worth exploring: a cross-run
+persistent cache so a second session starts warm even where no record exists.
 
 Frequency **is** the signal to preload on, and that is now measured rather than assumed: over the
 committed route traces, predicting a token's experts from the run's hottest list is right 26.7 %

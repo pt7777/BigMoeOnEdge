@@ -3592,6 +3592,33 @@ std::unique_ptr<Session> Session::open_placed(const SessionConfig & cfg,
     im.warn_about_load(cfg);
 
     im.fit_cache_to_free(cfg.moe);
+    // The expert cache starts filled with what this model decoded most often, from its own routing
+    // record (MoeStreamConfig::cache_warm): the experts a short session would otherwise read one miss
+    // at a time inside its first answers. Last, once nothing at load moves the cache's budget, and
+    // before ready: a read still queued when the first request loads a layer would be cancelled
+    // there. What it cost goes in the record (MeasuredKnobs::cache_warm_experts, cache_warm_s), for
+    // the next plan to price it at.
+    // dt:open.host-cache-warm
+    if (cfg.moe.enabled && cfg.moe.cache_warm && cfg.moe.cache_warm_experts && !cfg.moe.cache_warm_experts->empty()) {
+        const auto t0 = clock_t_::now();
+        const std::vector<uint32_t> & hot = *cfg.moe.cache_warm_experts;
+        uint64_t bytes = 0;
+        const size_t n = im.source.warm(hot, [&] { return o.stopped(); }, bytes);
+        const double s = secs(t0, clock_t_::now());
+        if (im.source.fatal()) {
+            error = "reading the model's experts into the cache at load failed";
+            return nullptr;
+        }
+        if (n > 0) {
+            im.trials.result.cache_warm_experts = (int) n;
+            im.trials.result.cache_warm_s = s;
+        }
+        log_printf(LogLevel::Info,
+                   "expert cache: %zu of the %zu experts this model decoded most often read at load, %.1f MiB in "
+                   "%.2f s",
+                   n, hot.size(), (double) bytes / (1024.0 * 1024.0), s);
+        if (o.stopped()) return nullptr;
+    }
 
     im.load_seconds = secs(t_load0, clock_t_::now());
     detail::log_memory_snapshot("session-ready");
@@ -4900,6 +4927,9 @@ struct Session::Impl::Turn {
             s.cache_evictions = st.evictions;
             s.cache_rereads = st.rereads;
             s.cache_cold_admits = st.cold_admits;
+            s.cache_warm_hits = st.warm_hits;
+            s.cache_warm_evicted = st.warm_evicted;
+            s.cache_warm_unused = st.warm_unused;
             s.cache_discarded = st.discarded;
             s.cache_discarded_on_hit = st.discarded_on_hit;
             const RowSourceStats rs = im.source.row_stats();

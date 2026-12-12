@@ -27,6 +27,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -133,6 +134,15 @@ public:
     // move the live budget under it (below) without replacing it.
     void set_cache_budget(size_t bytes);
     size_t cache_budget() const { return cache_max_; }
+    // Fill the cache at load with `hot` ((layer << 16) | expert, hottest first: a routing record's
+    // ranking), as many as fit in what the budget leaves free, and return how many were read and
+    // their bytes. Each layer is one batch: the experts' slices in file order on every lane at once,
+    // neighbours in a projection merged into one read as far as a lane's bounce already holds,
+    // rather than one miss at a time inside a step. An entry it fills is placed at the cold end of
+    // the cache, so a real miss outranks it until a step uses it. A key this run does not stream (a
+    // layer out of range, dense or on a device, an expert past the count) is skipped. `stop` is asked
+    // between layers. PRECONDITION: no decode in flight (the session calls it at load).
+    size_t warm(const std::vector<uint32_t> & hot, const std::function<bool()> & stop, uint64_t & bytes);
     // The cache brake's resize. An ordinary cache: the new budget, as set_cache_budget. A
     // discardable one: the budget comes down and the budget its owner set stays the ceiling, so it
     // climbs back once the system settles (DropFollowingBudget::braked). Same precondition.
@@ -220,6 +230,7 @@ private:
 
     // `j` carries the read AND (for the trace) what it serves; `lane` is who is doing it.
     bool read_slice(int lane, const IoJob & j);
+    bool read_batch(size_t njobs); // jobs_[0, njobs) on every lane, this thread as lane 0 unless overlapped
     void io_drain(int lane, uint64_t my_gen);
     void io_worker(int lane);
 
@@ -338,6 +349,13 @@ private:
     // the byte count. Reported per run; cheap enough (one byte per entry, one branch per read).
     std::vector<uint8_t> ever_evicted_;
     long long rereads_ = 0, evictions_ = 0, cold_admits_ = 0;
+    // Entries warm() read that no step has hit yet: a guess from the routing record, not a use.
+    // Eviction takes them before anything a step touched, a prompt's cold misses included
+    // (evict_to_budget). The counters say what became of the warm: hit, or evicted unused.
+    std::vector<uint8_t> cwarm_;
+    size_t cwarm_n_ = 0;
+    long long warm_hits_ = 0, warm_evicted_ = 0;
+    void warm_gone(int32_t id, bool hit);
     // Eval-thread wait counters (see IExpertSource::Stats): the async load's previous-batch drain
     // (lives in the compute residual) and the route-ahead adoption wait (lives inside mgmt).
     // Eval-thread only, like the LRU itself — two clock reads per wait, nothing on the lanes.
@@ -347,6 +365,9 @@ private:
     // What shared slots are aligned to: the coarsest read granule over the shards' readers, never
     // less than a page. Settled at init, once the readers have asked the files.
     size_t buf_align_ = 0;
+    // The largest expert slice, what every lane's bounce was opened for: a warm merges neighbours
+    // into one read only as far as this, so the bounces never grow for it.
+    size_t max_slice_ = 0;
 
     // The positioned readers that own the fd pools, bounces and O_DIRECT decision — one per shard
     // file, in shard order (a single-file model has exactly one). Expert slices are read through

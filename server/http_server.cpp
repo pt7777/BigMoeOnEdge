@@ -952,10 +952,14 @@ struct App {
         // to the session, which reopens as it where the device does not keep the model.
         {
             std::lock_guard<std::mutex> lk(plan_m);
+            const RunConfig * planned = load_plan.ok && load_plan.basis ? &load_plan.basis->facts.plan.config : nullptr;
+            if (planned) carry_plan_lists(effective, *planned);
             // dt:srv.load.fallback
-            if (load_plan.ok && load_plan.has_fallback && !effective.trial.answer_device.empty())
-                effective.fallback = std::make_shared<const RunConfig>(
-                    effective_config(store.config_with_plan(load_plan.fallback_values)));
+            if (load_plan.ok && load_plan.has_fallback && !effective.trial.answer_device.empty()) {
+                RunConfig f = effective_config(store.config_with_plan(load_plan.fallback_values));
+                if (planned && planned->fallback) carry_plan_lists(f, *planned->fallback);
+                effective.fallback = std::make_shared<const RunConfig>(std::move(f));
+            }
         }
         // A cancel after the result was accepted must still prevent record writes and the load.
         // load() checks the same job atomically at admission, closing the check/start gap.
@@ -1003,6 +1007,7 @@ struct App {
         EngineHost::OpenFallback fb;
         fb.requested = store.config_with_plan(other.values);
         fb.effective = effective_config(fb.requested);
+        if (other.basis) carry_plan_lists(fb.effective, other.basis->facts.plan.config);
         fb.taken = [this, other, named](const std::string & error) {
             log_printf(LogLevel::Warn, "the plan's side could not be opened (%s); its other side was loaded instead",
                        error.c_str());
@@ -1046,6 +1051,17 @@ struct App {
         // mmproj file reads images with nothing set.
         if (effective.mmproj.empty()) effective.mmproj = lib.projector_for(requested.model_path);
         return effective;
+    }
+
+    // What the plan chose that no parameter holds: the experts a cache starts with come from the model's
+    // routing record (ModelProfile::hottest), never from a setting, so the settings a load is rebuilt from
+    // cannot carry them, and a warm the plan turned on, or one pinned on, would open with nothing to read.
+    // They go with the plan that chose them, to a load of its model whose switch is still on.
+    static void carry_plan_lists(RunConfig & to, const RunConfig & plan) {
+        // dt:srv.load.warm-lists
+        if (to.model_path != plan.model_path) return;
+        if (to.moe.cache_warm) to.moe.cache_warm_experts = plan.moe.cache_warm_experts;
+        if (to.moe.device_cache_warm) to.moe.device_cache_warm_experts = plan.moe.device_cache_warm_experts;
     }
 
     // Everything that only means something on a running stream, turned off with it. A default the

@@ -252,6 +252,12 @@ std::string format_measured_knobs(const std::vector<MeasuredKnobs> & records) {
             std::snprintf(num, sizeof(num), "%.3f", r.warm_s);
             out += std::string(" warm_s=") + num;
         }
+        // The last warm of the expert cache in the streamer's memory: the same, under its own keys.
+        if (r.cache_warm_experts > 0) {
+            out += " cache_warm_experts=" + std::to_string(r.cache_warm_experts);
+            std::snprintf(num, sizeof(num), "%.3f", r.cache_warm_s);
+            out += std::string(" cache_warm_s=") + num;
+        }
         // What each draft accepted, beside the draft sides' rates: written once a side is measured.
         if (r.spec_tps > 0.0 || r.no_spec_tps > 0.0 || r.drafter_tps > 0.0) {
             std::snprintf(num, sizeof(num), "%.4f", r.spec_accept);
@@ -400,6 +406,10 @@ bool parse_measured_knobs(const std::string & text, std::vector<MeasuredKnobs> &
                 ok = as_int(r.warm_experts);
             else if (k == "warm_s")
                 ok = as_double(r.warm_s);
+            else if (k == "cache_warm_experts")
+                ok = as_int(r.cache_warm_experts);
+            else if (k == "cache_warm_s")
+                ok = as_double(r.cache_warm_s);
             else if (k == "spec_accept")
                 ok = as_double(r.spec_accept);
             else if (k == "drafter_accept")
@@ -482,9 +492,10 @@ bool parse_measured_knobs(const std::string & text, std::vector<MeasuredKnobs> &
             !(r.decode_compute_s >= 0.0) || r.decode_threads < 0 || !(r.decode_hit >= -1.0 && r.decode_hit <= 1.0) ||
             !(r.decode_cache_mib >= 0.0) || r.decode_gpu_layers < -1 || r.decode_device_cache_mb < 0 ||
             r.mix_requests < 0 || !(r.mix_gen_tokens >= 0.0) || !(r.mix_wide_prompt_tokens >= 0.0) ||
-            !(r.host_prefill_tps >= 0.0) || r.warm_experts < 0 || !(r.warm_s >= 0.0) ||
-            !(r.spec_accept >= 0.0 && r.spec_accept <= 1.0) || !(r.drafter_accept >= 0.0 && r.drafter_accept <= 1.0) ||
-            r.spec_draft < 0 || r.spec_draft > SpecConfig::draft_max_limit || r.drafter_draft < 0 ||
+            !(r.host_prefill_tps >= 0.0) || r.warm_experts < 0 || !(r.warm_s >= 0.0) || r.cache_warm_experts < 0 ||
+            !(r.cache_warm_s >= 0.0) || !(r.spec_accept >= 0.0 && r.spec_accept <= 1.0) ||
+            !(r.drafter_accept >= 0.0 && r.drafter_accept <= 1.0) || r.spec_draft < 0 ||
+            r.spec_draft > SpecConfig::draft_max_limit || r.drafter_draft < 0 ||
             r.drafter_draft > SpecConfig::draft_max_limit || !(r.drafter_pass_device_s >= 0.0) ||
             !(r.drafter_pass_host_s >= 0.0) || !(r.head_context_mb >= 0.0) || !(r.drafter_context_mb >= 0.0) ||
             !(r.device_pool_residue_mb >= -1.0) || r.device_failed_width < 0 || r.drafter_pass_device_draft < 0 ||
@@ -501,9 +512,9 @@ bool parse_measured_knobs(const std::string & text, std::vector<MeasuredKnobs> &
 int MeasuredKnobs::verdicts() const {
     int n = (threads > 0) + (overlap >= 0) + usage_requests + (width_held >= 0) + (decode_compute_s > 0.0) +
             (decode_hit >= 0.0) + mix_requests + (host_prefill_tps > 0.0) + (warm_experts > 0) +
-            (drafter_pass_device_s > 0.0) + (drafter_pass_host_s > 0.0) + (head_context_mb > 0.0) +
-            (drafter_context_mb > 0.0) + (device_pool_residue_mb >= 0.0) + (device_failed_width > 0) +
-            (int) prefill.size() + (int) device_answers.size();
+            (cache_warm_experts > 0) + (drafter_pass_device_s > 0.0) + (drafter_pass_host_s > 0.0) +
+            (head_context_mb > 0.0) + (drafter_context_mb > 0.0) + (device_pool_residue_mb >= 0.0) +
+            (device_failed_width > 0) + (int) prefill.size() + (int) device_answers.size();
     for (const LoadSide & d : k_load_sides)
         n += (this->*d.decode > 0.0) + (d.prompt && this->*d.prompt > 0.0) + (d.unviable && this->*d.unviable > 0);
     return n;
@@ -557,6 +568,10 @@ void keep_measured_knobs(std::vector<MeasuredKnobs> & records, const MeasuredKno
             if (rec.warm_experts > 0) {
                 r.warm_experts = rec.warm_experts;
                 r.warm_s = rec.warm_s;
+            }
+            if (rec.cache_warm_experts > 0) {
+                r.cache_warm_experts = rec.cache_warm_experts;
+                r.cache_warm_s = rec.cache_warm_s;
             }
             if (rec.spec_draft > 0) {
                 r.spec_accept = rec.spec_accept;

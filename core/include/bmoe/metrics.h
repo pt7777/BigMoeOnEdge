@@ -225,6 +225,9 @@ struct RunSummary {
     long long cache_evictions = 0;
     long long cache_rereads = 0;
     long long cache_cold_admits = 0;      // misses a prompt admitted cold (MoeStreamConfig::cache_prefill_cold)
+    long long cache_warm_hits = 0;        // experts the load's warm read that a step hit (MoeStreamConfig::cache_warm)
+    long long cache_warm_evicted = 0;     // of them, evicted before any step hit them
+    long long cache_warm_unused = 0;      // of them, resident and not hit yet
     long long cache_discarded = 0;        // cached experts the system dropped under memory pressure
     long long cache_discarded_on_hit = 0; // of those, the ones a lookup found dropped and read again
 

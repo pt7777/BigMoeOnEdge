@@ -98,6 +98,11 @@ public:
         long long evictions = 0;
         long long rereads = 0;
         long long cold_admits = 0; // misses a wide graph admitted at the cold end (cache_prefill_cold)
+        // The experts the load's warm read (MoeStreamConfig::cache_warm): hit by a step, evicted
+        // before any step hit them, and still resident unhit.
+        long long warm_hits = 0;
+        long long warm_evicted = 0;
+        long long warm_unused = 0;
         // Offered entries (MoeStreamConfig::cache_discard) the system dropped under pressure, noticed
         // when a lookup wanted one or when it reached the LRU tail: memory given back with nothing
         // written to swap.

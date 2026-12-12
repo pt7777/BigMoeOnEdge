@@ -5983,6 +5983,99 @@ void choose_cache_warm(
     p.decisions.push_back(std::move(d));
 }
 
+// ── the expert cache warmed at load ──
+// The cache in this streamer's memory starts empty too, and fills on its misses: each read from the
+// file inside a step, one layer's experts at a time with the step waiting. On a box reading a SATA
+// drive the first answers of a model several times its memory decoded about 3x slower than a stock
+// load that maps the file and reads it whole (#802). So it is warmed as the device cache is, from the
+// same record and on the same terms, with the file as the miss path: the bytes read at load, a layer
+// at a time on every lane (ExpertStreamSource::warm), against the same bytes read as misses inside the
+// steps. Both read the same slices on the same lanes, so a warm not yet measured here is priced at the
+// rate the storage probe gave a slice on those lanes; once one is, at the rate it read at.
+void choose_host_cache_warm(
+    Plan & p, const HardwareProfile & hw, const ModelProfile & m, const PlanRequest & req, const PlannerPolicy & pol) {
+    RunConfig & c = p.config;
+    // dt:plan.host-cache-warm
+    if (!c.moe.enabled || c.moe.cache_mb <= 0 || m.hottest.empty() || !m.hit_curve.measured) return;
+    if (req.is_pinned("cache-warm")) {
+        if (c.moe.cache_warm) c.moe.cache_warm_experts = m.hottest.keys;
+        return;
+    }
+    for (const Decision & x : p.decisions)
+        if (x.knob == "cache-warm") return;
+    Decision d;
+    d.knob = "cache-warm";
+    d.value = "off";
+    d.source = Source::Derived;
+    const auto mib_s = [](double b) { return u64s((uint64_t) (b / (1024.0 * 1024.0))); };
+    const uint64_t cache = (uint64_t) c.moe.cache_mb << 20;
+    // Slots of a prefill device that take turns with the cache take its coldest entries before each prompt
+    // the device computes (PrefillDeviceConfig::slots_on_demand), and the warm sits at the cold end: it
+    // holds what the cache keeps beside them, and reads no more than that.
+    const uint64_t lent =
+        c.prefill.enabled() && c.prefill.slots_on_demand ? prefill_need(m, std::max(1, c.prefill.slots)) : 0;
+    size_t n_held = 0;
+    const uint64_t held = m.hottest.held_bytes(cache > lent ? cache - lent : 0, &n_held);
+    if (held == 0) return;
+    const uint32_t slice = (uint32_t) m.expert_slice_bytes;
+    const uint32_t lanes = c.moe.io_threads > 0 ? (uint32_t) c.moe.io_threads : hw.storage.best_lanes(slice);
+    const double flash = slice && lanes ? hw.storage.rate_at(slice, lanes) : 0.0;
+    if (flash <= 0.0) {
+        d.brief = "The expert cache starts empty: what a miss costs here is unmeasured.";
+        d.reason = "warming it would read " + mib_s((double) held) +
+                   " MiB at load, and with no measured rate for the file's reads there is no price to weigh that by";
+        p.decisions.push_back(std::move(d));
+        return;
+    }
+    const double miss_path = 1.0 / (flash * 1024.0 * 1024.0);
+    const double routed = (double) m.group(WeightGroup::Experts).bytes_per_token;
+    const double missed = (1.0 - m.hit_curve.hit_share(cache)) * (double) m.hit_curve.decode_tokens * routed;
+    const double set = (double) m.hottest.cum_bytes.back();
+    const double first = missed > 0.0 ? std::min(1.0, set / missed) : 1.0;
+    const MeasuredKnobs & mk = m.knobs;
+    double fill_per_byte = miss_path;
+    bool measured = false;
+    if (mk.cache_warm_experts > 0 && mk.cache_warm_s > 0.0) {
+        const size_t k = std::min((size_t) mk.cache_warm_experts, m.hottest.cum_bytes.size());
+        const double bytes = (double) m.hottest.cum_bytes[k - 1];
+        if (bytes > 0.0) {
+            fill_per_byte = mk.cache_warm_s / bytes;
+            measured = true;
+        }
+    }
+    // As for the device cache: a miss moves the same bytes from the same file as the fill, so it
+    // costs at least what the fill measured per byte, and a fill measured slower than the probed rate
+    // says that load read slower, not that the misses would be cheaper.
+    const double fill_s = (double) held * fill_per_byte;
+    const double saved_s = (double) held * first * std::max(miss_path, fill_per_byte);
+    const bool warm = fill_s <= saved_s * (1.0 + (double) pol.min_backend_win);
+    char nums[400];
+    std::snprintf(nums, sizeof(nums),
+                  "the %zu experts this model's routing record decoded most often that a %s MiB cache holds, %s MiB, "
+                  "read in %.2f s at load (%s); cold, %.0f%% of the record's misses at this cache are first touches "
+                  "(its decoded experts, %s MiB, over its missed bytes), which cost the steps %.2f s",
+                  n_held, mib_s((double) cache).c_str(), mib_s((double) held).c_str(), fill_s,
+                  measured ? "at the rate the last warm here read" : "priced at the file's probed rate", 100.0 * first,
+                  mib_s(set).c_str(), saved_s);
+    d.source = measured ? Source::Measured : Source::Derived;
+    const std::string beside =
+        lent > 0 ? " beside the " + mib_s((double) lent) + " MiB its prefill slots borrow before each prompt" : "";
+    if (warm) {
+        c.moe.cache_warm = true;
+        c.moe.cache_warm_experts = lent > 0 && n_held < m.hottest.keys->size()
+                                       ? std::make_shared<const std::vector<uint32_t>>(
+                                             m.hottest.keys->begin(), m.hottest.keys->begin() + (std::ptrdiff_t) n_held)
+                                       : m.hottest.keys;
+        d.value = "on";
+        d.brief = "The expert cache starts with the " + size_brief(held) + " of experts this model used most.";
+        d.reason = std::string(nums) + beside + "; the read at load moves them out of the steps";
+    } else {
+        d.brief = "The expert cache starts empty: its misses are mostly its size, not first touches.";
+        d.reason = std::string(nums) + beside + ", less than the read by the margin";
+    }
+    p.decisions.push_back(std::move(d));
+}
+
 Plan plan_run_placed(const RunConfig & base,
                      const HardwareProfile & hw,
                      const ModelProfile & model,
@@ -6064,6 +6157,7 @@ Plan plan_run(const RunConfig & base,
     // which arms its side only on a configuration validate() accepts, and again on what is handed over.
     one_trial_a_load(p.config);
     choose_cache_warm(p, one_per_card, model, req, pol);
+    choose_host_cache_warm(p, one_per_card, model, req, pol);
     choose_spec(p, base, one_per_card, model, projected, req, pol);
     // dt:plan.staging.drafting
     // A draft armed after the copy's rule (choose_spec decides last): a load that drafts keeps no rate

@@ -1,7 +1,9 @@
 # Temporal prefetch
 
 The expert LRU cache is filled reactively: a layer's experts are read only once its router has
-selected them. That leaves the read on the critical path — the first tokens of a generation miss
+selected them. (The one exception is a plan's warm at load, `--cache-warm`, which reads the record's
+hottest experts before the first request — it cannot run here, since every real load cancels the
+reads this path has queued.) That leaves the read on the critical path — the first tokens of a generation miss
 often and stall on flash (see [benchmarks.md](benchmarks.md)). Temporal prefetch reads ahead.
 
 > **Measured, 2026-07-20 — the bet below does not pay on gpt-oss, and the premise is weaker than
